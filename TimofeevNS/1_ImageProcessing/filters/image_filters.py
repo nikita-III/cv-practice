@@ -77,6 +77,14 @@ def _ellipse_mask(h: int, w: int) -> np.ndarray: #p obvious but math
     inside = ((xs - cx) / a) ** 2 + ((ys - cy) / b) ** 2 <= 1.0
     return inside.astype(np.uint8) * 255
 
+def inverse_ellipse_mask(h: int, w: int) -> np.ndarray: #p obvious but math
+    cy, cx = (h - 1) / 2.0, (w - 1) / 2.0
+    a, b = w / 2.0, h / 2.0
+    ys = np.arange(h, dtype=np.float32)[:, None]
+    xs = np.arange(w, dtype=np.float32)[None, :]
+    inside = ((xs - cx) / a) ** 2 + ((ys - cy) / b) ** 2 > 1.0 #
+    return inside.astype(np.uint8) * 255
+
 def generate_random_points(image_shape: Tuple[int, ...], count: int) -> List[Point]: #p obvious
     h, w = image_shape[:2]
     return [(random.randint(0, h - 1), random.randint(0, w - 1))
@@ -306,30 +314,55 @@ def detect_edges(image: np.ndarray, #p sobel
         edges = _dilate(edges, thickness)
     return edges
 
-def neonify(image: np.ndarray, #p edges + blur + img postprocessing + summarising
+def neonify(image: np.ndarray, # заменено
             thickness: int = 3,
             glow_color: Tuple[int, int, int] = (255, 0, 255),
             glow_intensity: float = 0.8,
             blur_sigma: float = 7.0) -> np.ndarray:
+    """
+    Возвращает только слой свечения: изображение на чёрном фоне,
+    где края и их ореол окрашены в glow_color.
+    Размытие и наложение на исходное - на стороне вызывающего кода.
+    """
     edges = detect_edges(image, thickness=thickness)
     glow = _gaussian_blur(edges.astype(np.float32), sigma=blur_sigma)
     glow = np.clip(glow, 0, 255)
 
-    glow_colored = np.zeros_like(image)
-    glow_colored[:] = glow_color
+    glow_layer = np.zeros(image.shape, dtype=np.float32)
+    for c in range(3):
+        glow_layer[..., c] = glow_color[c] * (glow / 255.0) * glow_intensity
 
-    alpha = np.clip((glow / 255.0) * glow_intensity, 0.0, 1.0)[..., None]
+    edge_mask = edges > 0
+    glow_layer[edge_mask] = glow_color
 
-    darkened = image.astype(np.float32) * 0.3
-    result = darkened * (1 - alpha) + glow_colored.astype(np.float32) * alpha
-    result = np.clip(result, 0, 255).astype(np.uint8)
+    return np.clip(glow_layer, 0, 255).astype(np.uint8)
 
-    result[edges > 0] = glow_color
+def blur_image(image: np.ndarray, sigma: float = 3.0) -> np.ndarray: # добавлено
+    """Гауссово размытие цветного изображения (каждый канал отдельно)."""
+    result = np.zeros_like(image, dtype=np.float32)
+    for c in range(3):
+        result[..., c] = _gaussian_blur(image[..., c].astype(np.float32), sigma)
+    return np.clip(result, 0, 255).astype(np.uint8)
+
+def blur_outside_ellipse(image: np.ndarray, boundary, sigma: float = 3.0) -> np.ndarray:
+    """Размывает все пиксели снаружи эллипса (boundary — маска или множество)."""
+    if boundary is None:
+        return image.copy()
+
+    boundary = np.asarray(boundary)
+    if boundary.size == 0:
+        return image.copy()
+    if boundary.dtype != np.bool_:
+        boundary = boundary > 0
+
+    blurred = blur_image(image, sigma)
+    result = image.copy()
+    result[boundary] = blurred[boundary]
     return result
 
-# 16-17. edxdy — регионы между вложенными эллипсами
+# 16-17. edxdy - регионы между вложенными эллипсами
 
-def _ellipse_boundary(cx: float, cy: float, #p kinda obvious
+def _ellipse_boundary(cx: float, cy: float, #p Множество точек на периметре эллипса
                       a: float, b: float,
                       W: int, H: int) -> Set[Point]:
     if a <= 0 or b <= 0:
@@ -400,6 +433,41 @@ def edxdy(image: np.ndarray, #p return elliptic rings
         prev_inside = cur_inside
 
     return result
+
+def vignette_smooth(image: np.ndarray,
+                    h_semi: float, v_semi: float,
+                    brighten: bool,
+                    strength: float = 1.0) -> np.ndarray:
+    """
+    Плавная виньетка: каждый пиксель вне начального эллипса
+    осветляется/затемняется пропорционально его расстоянию от центра.
+
+    Расстояние измеряется в «эллиптических» координатах:
+        r = sqrt( ((x-cx)/h_semi)^2 + ((y-cy)/v_semi)^2 )
+    r=1 - граница эллипса, r=r_max - самый дальний угол.
+    """
+    H, W = image.shape[:2]
+    cy, cx = (H - 1) / 2.0, (W - 1) / 2.0
+
+    ys, xs = np.mgrid[0:H, 0:W].astype(np.float32)
+    u = (xs - cx) / h_semi
+    v = (ys - cy) / v_semi
+    r = np.sqrt(u * u + v * v)
+
+    r_max = float(r.max())
+    if r_max <= 1.0:
+        return image.copy()
+
+    amount = np.clip((r - 1.0) / (r_max - 1.0), 0.0, 1.0) * strength
+    amount = np.minimum(amount, 1.0)[..., None]
+
+    result = image.astype(np.float32)
+    if brighten:
+        result = result + (255.0 - result) * amount
+    else:
+        result = result * (1.0 - amount)
+
+    return np.clip(result, 0, 255).astype(np.uint8)
 
 def _apply_vignette_random_sets(image: np.ndarray, #p applies procedure for each ring
                                 rings: List[Set[Point]],

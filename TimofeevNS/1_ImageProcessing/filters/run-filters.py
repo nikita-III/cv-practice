@@ -14,6 +14,11 @@ from image_filters import (
     desaturate_image,
     apply_film_whole,
     apply_antique,
+    blur_image,
+    _ellipse_boundary,
+    blur_outside_ellipse,
+    inverse_ellipse_mask,
+    vignette_smooth,
 )
 
 
@@ -21,6 +26,30 @@ def parse_color(s: str) -> Tuple[int, int, int]:
     parts = s.split(',')
     return tuple(int(p.strip()) for p in parts)
 
+def apply_neon(image, p):
+    glow_color = parse_color(p['neon_glow_color'])
+    glow = neonify(
+        image,
+        thickness=p['neon_thickness'],
+        glow_color=glow_color,
+        glow_intensity=p['neon_glow_intensity'],
+        blur_sigma=p['neon_blur_sigma'],
+    )
+    blurred = blur_image(glow, sigma=p['neon_glow_blur']).astype(np.float32)
+    darkened = image.astype(np.float32) * p['neon_darken']
+    return np.clip(darkened + blurred, 0, 255).astype(np.uint8)
+
+def apply_matte_vignette(image, p):
+    """Размытие краёв (за пределами эллипса) + плавная виньетка."""
+    h, w = image.shape[:2]
+    outside = inverse_ellipse_mask(h, w)
+    blurred = blur_outside_ellipse(image, outside, sigma=p['matte_blur_sigma'])
+    h_semi = p['vignette_h_semi'] if p['vignette_h_semi'] is not None else w / 4.0
+    v_semi = p['vignette_v_semi'] if p['vignette_v_semi'] is not None else h / 4.0
+    return vignette_smooth(
+        blurred, h_semi, v_semi,
+        p['vignette_brighten'], p['vignette_strength'],
+    )
 
 def get_filter_map():
     """Словарь: имя фильтра -> функция(image, params)."""
@@ -28,13 +57,8 @@ def get_filter_map():
         'grayscale': lambda img, p: convert_to_grayscale(img), #p grayscale
         'resize': lambda img, p: resize_image(img, p['resize_width'], p['resize_height']), #p resize
         'ellipse_mask': lambda img, p: apply_ellipse_mask(img, parse_color(p['mask_color'])), #p matte
-        'neon': lambda img, p: neonify( #p neon
-            img,
-            thickness=p['neon_thickness'],
-            glow_color=parse_color(p['neon_glow_color']),
-            glow_intensity=p['neon_glow_intensity'],
-            blur_sigma=p['neon_blur_sigma'],
-        ),
+        'neon': lambda img, p: apply_neon(img, p),  # p neon (glow + blur + composite)
+        'matte_vignette': lambda img, p: apply_matte_vignette(img, p),  # p matte blur + vignette
         'aging': lambda img, p: apply_aging( #p antique
             img,
             center=(img.shape[0] // 2, img.shape[1] // 2),
@@ -54,7 +78,7 @@ def get_filter_map():
             vignette_strength=p['aging_vignette_strength'],
         ),
         'desaturate': lambda img, p: desaturate_image(img, percent=p['desaturate_percent']), #p fade
-        'antique': lambda img, p: apply_antique(  # p antique
+        'antique': lambda img, p: apply_antique(  #p antique
             img,
             center=(img.shape[0] // 2, img.shape[1] // 2),
             desaturate_percent=p['antique_desaturate_percent'],
@@ -108,6 +132,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument('--neon-glow-color', default='255,0,255')
     parser.add_argument('--neon-glow-intensity', type=float, default=0.8)
     parser.add_argument('--neon-blur-sigma', type=float, default=7.0)
+    parser.add_argument('--neon-glow-blur', type=float, default=3.0)
+    parser.add_argument('--neon-darken', type=float, default=0.3)
+    parser.add_argument('--matte-blur-sigma', type=float, default=3.0)
     parser.add_argument('--sepia-strength', type=float, default=1.0)
     parser.add_argument('--aging-sepia-strength', type=float, default=1.0)
     parser.add_argument('--aging-scratch-coefficient', type=float, default=0.8)
